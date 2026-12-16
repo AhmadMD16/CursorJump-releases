@@ -1,0 +1,90 @@
+name: Publish signed CursorJump 0.17.4
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cursorjump-v0.17.4-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.event.repository.private == false && github.repository == 'AhmadMD16/CursorJump-releases' && github.ref == 'refs/heads/main' && github.actor == 'AhmadMD16' && github.triggering_actor == 'AhmadMD16' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Require actual owner approval for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e 'any(.[]; .state == "approved" and .user.login == "AhmadMD16" and any(.environments[]; .name == "release"))' >/dev/null
+      - name: Install BLAKE3 hasher
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends b3sum
+      - name: Verify the staged installers and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="/repos/AhmadMD16/CursorJump-releases"
+          draft=485125488
+          tag=v0.17.4
+          names=(CursorJump-0.17.4-mac.zip CursorJump-0.17.4.dmg CursorJump.dmg CursorJump-0.17.4-Setup.exe CursorJump-Setup.exe latest.toml latest.toml.sig release.sha256 release.sha256.sig)
+          mkdir -m 700 "$RUNNER_TEMP/cursorjump"
+          cd "$RUNNER_TEMP/cursorjump"
+          function validate_draft() {
+            jq -e --arg tag "$tag" --argjson draft "$draft" '.id == $draft and .prerelease == false and .draft == true and .tag_name == $tag and .target_commitish == "main" and .published_at == null and .author.login == "AhmadMD16" and (.assets | length) == 9' "$1" >/dev/null
+          }
+          function fingerprint() {
+            jq -c '[.assets[] | [.id,.name,.size,.digest,.state]] | sort' "$1"
+          }
+          gh api "$repo/releases/latest" | jq -e '.id == 484143715 and .tag_name == "v0.17.3" and .draft == false and .prerelease == false' >/dev/null
+          gh api "$repo/releases/$draft" > first.json
+          validate_draft first.json
+          test "$(fingerprint first.json | sha256sum | cut -d' ' -f1)" = 'b42976e01a88e58164eda265ca3278fbb180a1a08f05b5927c6ba8405c051d7f'
+          for name in "${names[@]}"; do
+            id=$(jq -er --arg n "$name" '.assets | map(select(.name == $n and .state == "uploaded" and .size > 0 and .size <= 209715200)) | select(length == 1) | .[0].id' first.json)
+            gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$id" > "$name"
+          done
+          printf '%s  %s\n' 'e8bc3aef6bac3273ecf86e09b29b3ae7a3e7ea7d8ce559614a7cae6dd467ac98' release.sha256 | sha256sum --check --status
+          python3 -I - <<'PY'
+          import hashlib, pathlib as p, re, subprocess as s, tomllib
+          public = bytes.fromhex("94406aafe1bef9b6826b5ab41d4de801cdd816bd55ad99de47aad05da31d9341")
+          p.Path("trusted.der").write_bytes(bytes.fromhex("302a300506032b6570032100") + public)
+          for name in ("latest.toml", "release.sha256"):
+              sig = p.Path(name + ".sig").read_text().strip()
+              assert re.fullmatch(r"[a-fA-F0-9]{128}", sig), "Invalid Ed25519 signature format"
+              p.Path("signature.bin").write_bytes(bytes.fromhex(sig))
+              s.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", "trusted.der", "-keyform", "DER", "-rawin", "-in", name, "-sigfile", "signature.bin"], check=True)
+          expected = {"CursorJump-0.17.4-mac.zip", "CursorJump-0.17.4.dmg", "CursorJump.dmg", "CursorJump-0.17.4-Setup.exe", "CursorJump-Setup.exe", "latest.toml", "latest.toml.sig"}
+          for line in p.Path("release.sha256").read_text().splitlines():
+              m = re.fullmatch(r"([a-f0-9]{64})  ([a-zA-Z0-9._-]+)", line)
+              assert m is not None, "Invalid release checksum format"
+              digest, name = m.groups()
+              expected.remove(name)
+              with p.Path(name).open("rb") as f:
+                  assert hashlib.file_digest(f, "sha256").hexdigest() == digest, f"Bad SHA256 for {name}"
+          assert not expected, "Files missing from signed checksums"
+          for name, alias in (("CursorJump-0.17.4.dmg", "CursorJump.dmg"), ("CursorJump-0.17.4-Setup.exe", "CursorJump-Setup.exe")):
+              s.run(["cmp", "--silent", name, alias], check=True)
+          doc = tomllib.loads(p.Path("latest.toml").read_text())
+          assert doc["version"] == "0.17.4" and len(doc["file"]) == 2, "Wrong updater version or manifest layout"
+          installers = {"macos": "CursorJump-0.17.4-mac.zip", "windows": "CursorJump-0.17.4-Setup.exe"}
+          for f in doc["file"]:
+              path = installers.pop(f["platform"])
+              assert f["url"] == path and f["size"] == p.Path(path).stat().st_size, "Wrong updater file or size"
+              assert f["blake3"] == s.check_output(["b3sum", "--no-names", path], text=True).strip(), "Wrong BLAKE3"
+          assert not installers
+          PY
+          gh api "$repo/releases/$draft" > ready.json
+          validate_draft ready.json
+          cmp <(fingerprint first.json) <(fingerprint ready.json)
+          gh api "$repo/releases/latest" | jq -e '.id == 484143715 and .tag_name == "v0.17.3" and .draft == false and .prerelease == false' >/dev/null
+          gh api -X PATCH "$repo/releases/$draft" -F draft=false -F prerelease=false -f make_latest=true > published.json
+          jq -e --arg tag "$tag" --argjson draft "$draft" '.id == $draft and .draft == false and .prerelease == false and .tag_name == $tag and .published_at != null and (.assets | length) == 9' published.json >/dev/null
+          cmp <(fingerprint first.json) <(fingerprint published.json)
