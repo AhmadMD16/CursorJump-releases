@@ -1,0 +1,137 @@
+name: Publish signed CursorJump 0.17.3
+on:
+  workflow_dispatch:
+    inputs:
+      draft_id:
+        description: Numeric release draft ID
+        required: true
+      mac_zip_sha256:
+        description: SHA256 of verified Mac zip artifact
+        required: true
+      mac_dmg_sha256:
+        description: SHA256 of verified Mac DMG artifact
+        required: true
+      windows_sha256:
+        description: SHA256 of verified Windows installer artifact
+        required: true
+permissions: {}
+concurrency:
+  group: cursorjump-v0.17.3-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'AhmadMD16/CursorJump-releases' && github.ref == 'refs/heads/main' && github.actor == 'AhmadMD16' && github.triggering_actor == 'AhmadMD16' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Require actual owner approval for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e 'any(.[]; .state == "approved" and .user.login == "AhmadMD16" and any(.environments[]; .name == "release"))' >/dev/null
+      - name: Install BLAKE3 hasher
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends b3sum
+      - name: Verify the exact staged draft and build manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+          MAC_ZIP_SHA: ${{ inputs.mac_zip_sha256 }}
+          MAC_DMG_SHA: ${{ inputs.mac_dmg_sha256 }}
+          WINDOWS_SHA: ${{ inputs.windows_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$DRAFT_ID" =~ ^[1-9][0-9]{0,18}$ ]]
+          for digest in "$MAC_ZIP_SHA" "$MAC_DMG_SHA" "$WINDOWS_SHA"; do
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          done
+          mkdir -m 700 "$RUNNER_TEMP/cursorjump"
+          cd "$RUNNER_TEMP/cursorjump"
+          repo="/repos/$GITHUB_REPOSITORY"
+          gh api "$repo/releases/latest" | jq -e '.tag_name == "v0.17.2"' >/dev/null
+          gh api "$repo/releases/$DRAFT_ID" > draft.json
+          jq -e '(.draft == true and .tag_name == "v0.17.3" and (.assets | length) == 5)' draft.json >/dev/null
+          for pair in             "CursorJump-0.17.3-mac.zip:$MAC_ZIP_SHA"             "CursorJump-0.17.3.dmg:$MAC_DMG_SHA"             "CursorJump.dmg:$MAC_DMG_SHA"             "CursorJump-0.17.3-Setup.exe:$WINDOWS_SHA"             "CursorJump-Setup.exe:$WINDOWS_SHA"; do
+            name="${pair%:*}"; digest="${pair#*:}"
+            id=$(jq -er --arg n "$name" '.assets | map(select(.name == $n and .state == "uploaded" and .size > 0 and .size <= 209715200)) | select(length == 1) | .[0].id' draft.json)
+            gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$id" > "$name"
+            printf '%s  %s\n' "$digest" "$name" | sha256sum --check --status
+          done
+          mkdir -m 700 previous
+          gh release download v0.17.2 -R "$GITHUB_REPOSITORY" -p latest.toml -p latest.toml.sig -D previous
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          notes = "Less allocation while forwarding audio; Windows speaker recovery and Mac signing improvements."
+          lines = ['version = "0.17.3"', 'notes = ' + json.dumps(notes)]
+          for platform, name in (("macos", "CursorJump-0.17.3-mac.zip"), ("windows", "CursorJump-0.17.3-Setup.exe")):
+              size = pathlib.Path(name).stat().st_size
+              digest = subprocess.check_output(["b3sum", "--no-names", name], text=True).strip()
+              assert 0 < size <= 209715200 and len(digest) == 64
+              lines += ["", "[[file]]", f'platform = "{platform}"', f'url = "{name}"', f"size = {size}", f'blake3 = "{digest}"']
+          pathlib.Path("latest.toml").write_text("\n".join(lines)+"\n")
+          PY
+      - name: Verify continuity with the existing key and sign
+        env:
+          SIGNING_SEED: ${{ secrets.UPDATE_SIGNING_KEY }}
+          TRUSTED_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/cursorjump"
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, tempfile
+          from pathlib import Path
+          def key(value):
+              assert re.fullmatch(r"[a-fA-F0-9]{64}", value.strip()), "A 32-byte key is required"
+              return bytes.fromhex(value.strip())
+          seed = key(os.environ.pop("SIGNING_SEED"))
+          trusted = key(os.environ.pop("TRUSTED_PUBLIC_KEY"))
+          with tempfile.TemporaryDirectory() as d:
+              p = Path(d)
+              pk = p / "secret.der"
+              pk.write_bytes(bytes.fromhex("302e020100300506032b657004220420") + seed)
+              pub = p / "public.der"
+              subprocess.run(["openssl", "pkey", "-in", str(pk), "-inform", "DER", "-pubout", "-outform", "DER", "-out", str(pub)], check=True)
+              assert pub.read_bytes() == bytes.fromhex("302a300506032b6570032100") + trusted, "Signing seed does not match the existing update public key"
+              previous = Path("previous/latest.toml.sig").read_text().strip()
+              assert re.fullmatch(r"[a-fA-F0-9]{128}", previous)
+              signature = p / "previous.sig"
+              signature.write_bytes(bytes.fromhex(previous))
+              def verify(manifest, sig):
+                  subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pub), "-keyform", "DER", "-rawin", "-in", manifest, "-sigfile", str(sig)], check=True)
+              verify("previous/latest.toml", signature)
+              signature = p / "result.sig"
+              subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(pk), "-keyform", "DER", "-rawin", "-in", "latest.toml", "-out", str(signature)], check=True)
+              verify("latest.toml", signature)
+              Path("latest.toml.sig").write_text(signature.read_bytes().hex()+"\n")
+          PY
+      - name: Confirm staged asset identities, upload signature, and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/cursorjump"
+          repo="/repos/$GITHUB_REPOSITORY"
+          compare_assets() {
+            jq -c '[.assets[] | [.id,.name,.size,.digest,.state] | select(.[1] != "latest.toml" and .[1] != "latest.toml.sig")] | sort' "$1"
+          }
+          gh api "$repo/releases/$DRAFT_ID" > current.json
+          jq -e '.draft == true and .tag_name == "v0.17.3" and (.assets | length) == 5' current.json >/dev/null
+          cmp <(compare_assets draft.json) <(compare_assets current.json)
+          for name in latest.toml latest.toml.sig; do
+            curl --fail-with-body --silent --show-error               -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream"               --data-binary "@$name"               "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID/assets?name=$name" >/dev/null
+          done
+          gh api "$repo/releases/$DRAFT_ID" > ready.json
+          cmp <(compare_assets draft.json) <(compare_assets ready.json)
+          jq -e '.draft == true and .tag_name == "v0.17.3" and (.assets | length) == 7 and any(.assets[]; .name == "latest.toml" and .state == "uploaded") and any(.assets[]; .name == "latest.toml.sig" and .state == "uploaded")' ready.json >/dev/null
+          gh api "$repo/releases/latest" | jq -e '.tag_name == "v0.17.2"' >/dev/null
+          gh api -X PATCH "$repo/releases/$DRAFT_ID" -F draft=false -F prerelease=false -f make_latest=true |
+            jq -e '.draft == false and .prerelease == false and .tag_name == "v0.17.3" and (.assets | length) == 7' >/dev/null
+
